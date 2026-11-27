@@ -85,10 +85,11 @@ For `--send-transfer` and `--send-email`, pass either a run-folder name under `o
 
 | Setting | Purpose |
 | --- | --- |
-| `scrape_days` | Number of recently observed CNVD records to load from `vulnerabilities.news` when `cnvd_ids` is not set. |
+| `scrape_days` | Publication lookback in days for CNVD records when `cnvd_ids` is not set. |
 | `mongo_uri` | MongoDB connection URI for the `vulnerabilities` database. Set `MONGODB_URI` in `.env` to override it, especially when using credentials. |
 | `cnvd_ids` | Optional CNVD ID list; resolves `cnvd:<id>` records from `vulnerabilities.news` and overrides `scrape_days`. |
 | `use_filtered_vuln_ids` | Enable software-cluster matching against all providers in `vulnerabilities.news`, identified by `source.provider`. |
+| `vuln_match_scrape_days` | Publication lookback in days for software-cluster matching. Defaults to `scrape_days`. |
 | `software_cluster_csv` | Sorted software-cluster summary used for matching. |
 | `vuln_match_top_n` | Maximum accepted matches per run (default `20`; this configuration uses `30`). |
 | `vuln_match_max_rejected` | Maximum AI-rejected candidates per run. `0` means unlimited (default); this configuration uses `100`. |

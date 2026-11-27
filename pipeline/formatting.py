@@ -15,9 +15,13 @@ def card_raw(card):
 
 
 def card_date(card):
-    return doc_published_text(
-        card.get("doc") or {}, card.get("source", "cnvd"), publication_date_only=True,
-    )
+    return doc_published_text(card.get("doc") or {}, card.get("source", "cnvd"))
+
+
+def display_date(value):
+    """Return the calendar-date portion of an ISO-like timestamp for reports."""
+    text = str(value or "").strip()
+    return text[:10] if len(text) >= 10 and text[4:5] == "-" and text[7:8] == "-" else text
 
 
 def format_severity(value, lang):
@@ -81,7 +85,7 @@ def word_rows(card, lang):
         (labels["title"] + val(localized(card, "title", lang)),),
         (labels["cve"], cve_text(card), labels["vendor"], vendor_text(card)),
         (labels["system"], asset_text(card), labels["product"], products),
-        (labels["threat"], format_severity(card.get("severity") or card_raw(card).get("severity"), lang), labels["date"], val(card_date(card))),
+        (labels["threat"], format_severity(card.get("severity") or card_raw(card).get("severity"), lang), labels["date"], val(display_date(card_date(card)))),
         (labels["hazard"] + hazard,),
         (labels["scope"] + val(card.get("affected_versions") or card.get("affected_products") or products),),
         (labels["ref"] + val(unique(card.get("references") or [])[:5]),),

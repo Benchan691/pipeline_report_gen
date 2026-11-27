@@ -10,11 +10,10 @@ from pipeline.mongo import (
     candidates_from_payload,
     doc_display_id,
     doc_provider,
-    doc_published_text,
     doc_record_id,
     query_news,
 )
-from pipeline.news_schema import news_fields, norm_severity
+from pipeline.news_schema import doc_publication_time, news_fields, norm_severity
 
 log = logging.getLogger(__name__)
 
@@ -195,7 +194,8 @@ def confirm_software_match(doc, source, match, cfg):
 
 
 def doc_date(doc):
-    return doc_published_text(doc)
+    published = doc_publication_time(doc)
+    return published.isoformat() if published else ""
 
 
 def freshness_points(value):
@@ -479,7 +479,8 @@ def build_filtered_matches(cfg):
 def load_filtered_candidates(cfg):
     log.info("Matching vulnerabilities against software clusters")
     payload, stats = build_filtered_matches(cfg)
-    candidates = candidates_from_payload(payload)
+    days = cfg.get("vuln_match_scrape_days", cfg.get("scrape_days"))
+    candidates = candidates_from_payload(payload, days=days)
     if not candidates:
         sys.exit("No vulnerabilities matched software clusters in the configured window.")
     return candidates, stats

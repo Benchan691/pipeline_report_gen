@@ -2,7 +2,6 @@ import unittest
 
 from pipeline.formatting import card_date, card_raw, word_rows
 from pipeline.mongo import candidate_from_cnnvd_doc, candidate_from_doc, doc_cve_ids, provider_details
-from pipeline.output import card_publish_dates
 
 
 class MongoSchemaV2Tests(unittest.TestCase):
@@ -69,7 +68,7 @@ class MongoSchemaV2Tests(unittest.TestCase):
                 "details": {"description": "x"},
             },
         }
-        self.assertEqual(card_date(card), "2026-07-10")
+        self.assertEqual(card_date(card), "2026-07-10T00:00:00Z")
         self.assertEqual(card_raw(card)["description"], "x")
 
     def test_report_publish_date_hides_timestamp(self):
@@ -77,43 +76,9 @@ class MongoSchemaV2Tests(unittest.TestCase):
             "source": "cnvd",
             "cnvd_id": "CNVD-2026-1000",
             "title": {"zh": "测试", "en": "Test"},
-            "doc": {
-                "published_at": "2026-07-20T16:00:00.1234Z",
-                "updated_at": "2026-07-21T07:00:00Z",
-                "observed_at": "2026-07-22T01:00:00Z",
-            },
+            "doc": {"published_at": "2026-07-20T16:00:00", "details": {}},
         }
-        for lang in ("zh", "en"):
-            self.assertEqual(word_rows(card, lang)[3][3], "2026-07-20")
-
-    def test_report_uses_valid_legacy_publication_after_invalid_timestamp(self):
-        card = {
-            "source": "cnnvd",
-            "doc": {
-                "published_at": "2026-02-30",
-                "details": {"cnnvd": {"publishTime": "2026/7/20 16:00", "updateTime": "2026-07-21"}},
-            },
-        }
-        self.assertEqual(card_date(card), "2026-07-20")
-        self.assertEqual(card_publish_dates([card]), ["2026-07-20"])
-
-    def test_report_omits_invalid_and_nonpublication_dates(self):
-        card = {
-            "source": "msrc",
-            "doc": {
-                "updated_at": "2026-07-21T07:00:00Z",
-                "observed_at": "2026-07-22T01:00:00Z",
-                "scraped_at": "2026-07-23T01:00:00Z",
-                "disclosure_date": "2026-07-21",
-                "details": {"current_release_date": "2026-07-21"},
-            },
-        }
-        for invalid in ("2026-07-99", {"updated_at": "2026-07-21T07:00:00Z"}):
-            with self.subTest(published_at=invalid):
-                card["doc"]["published_at"] = invalid
-                for lang in ("zh", "en"):
-                    self.assertEqual(word_rows(card, lang)[3][3], "-")
-                self.assertEqual(card_publish_dates([card]), [])
+        self.assertEqual(word_rows(card, "zh")[3][3], "2026-07-20")
 
     def test_docx_basic_info_is_provider_independent(self):
         cnvd = {

@@ -2,8 +2,11 @@
 
 import re
 from datetime import date, datetime, timezone
+from zoneinfo import ZoneInfo
 
 from pipeline.utils import norm_cnvd, norm_cnnvd, unique
+
+PUBLICATION_TIMEZONE = ZoneInfo("Asia/Hong_Kong")
 
 
 def doc_provider(doc, default=None):
@@ -89,55 +92,63 @@ def timestamp_text(value):
     return text(value)
 
 
-def _calendar_date(value):
+def _parse_publication_time(value):
     if isinstance(value, dict) and "value" in value:
         value = value["value"]
     if isinstance(value, dict):
         wrapped = value.get("$date")
         if not isinstance(wrapped, str) and not (isinstance(wrapped, dict) and "$numberLong" in wrapped):
-            return ""
+            return None
     elif not isinstance(value, (str, date)):
-        return ""
+        return None
     value = timestamp_text(value)
     if not value:
-        return ""
+        return None
     iso_value = value[:-1] + "+00:00" if value.endswith("Z") else value
     try:
-        return datetime.fromisoformat(iso_value).date().isoformat()
+        parsed = datetime.fromisoformat(iso_value)
     except ValueError:
-        pass
-    for date_format in (
-        "%Y-%m-%dT%H:%M:%S.%f%z", "%Y-%m-%dT%H:%M:%S.%f",
-        "%Y-%m-%d", "%Y/%m/%d", "%Y.%m.%d", "%Y/%m/%d %H:%M:%S", "%Y/%m/%d %H:%M",
-        "%d %b %Y", "%d %B %Y", "%b %d, %Y", "%B %d, %Y",
-    ):
-        try:
-            return datetime.strptime(value, date_format).date().isoformat()
-        except ValueError:
-            continue
-    return ""
+        for date_format in (
+            "%Y-%m-%dT%H:%M:%S.%f%z", "%Y-%m-%dT%H:%M:%S.%f",
+            "%Y-%m-%d", "%Y/%m/%d", "%Y.%m.%d", "%Y/%m/%d %H:%M:%S", "%Y/%m/%d %H:%M",
+            "%d %b %Y", "%d %B %Y", "%b %d, %Y", "%B %d, %Y",
+        ):
+            try:
+                parsed = datetime.strptime(value, date_format)
+                break
+            except ValueError:
+                continue
+        else:
+            return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=PUBLICATION_TIMEZONE)
+    try:
+        return parsed.astimezone(timezone.utc)
+    except OverflowError:
+        return None
 
 
-def doc_published_text(doc, source=None, *, publication_date_only=False):
+def doc_publication_time(doc, source=None):
+    """Return a valid publisher timestamp for candidate selection."""
     raw = provider_details(doc, source)
     values = (
+        doc.get("published_at"), raw.get("published_at"), raw.get("published_date"),
+        raw.get("publishDate"), raw.get("publishTime"), raw.get("initial_release_date"),
+        raw.get("published"), raw.get("release_date"), doc.get("published_time"),
+    )
+    # These legacy providers stored modification dates in disclosure_date.
+    if doc_provider(doc, source) not in {"cve", "nvd", "msrc", "qianxin"}:
+        values += (doc.get("disclosure_date"),)
+    return next((published for value in values if (published := _parse_publication_time(value))), None)
+
+
+def doc_published_text(doc, source=None):
+    raw = provider_details(doc, source)
+    return next((part for value in (
         doc.get("published_at"), raw.get("published_date"), raw.get("publishDate"),
-        raw.get("publishTime"),
-    )
-    if publication_date_only:
-        values += (
-            raw.get("published_at"), raw.get("initial_release_date"), raw.get("published"),
-            raw.get("release_date"), doc.get("published_time"),
-        )
-        # These legacy providers stored modification dates in disclosure_date.
-        if doc_provider(doc, source) not in {"cve", "nvd", "msrc", "qianxin"}:
-            values += (doc.get("disclosure_date"),)
-        return next((part for value in values if (part := _calendar_date(value))), "")
-    values += (
-        doc.get("disclosure_date"), doc.get("published_time"),
+        raw.get("publishTime"), doc.get("disclosure_date"), doc.get("published_time"),
         doc.get("observed_at"), doc.get("scraped_at"),
-    )
-    return next((part for value in values if (part := timestamp_text(value))), "")
+    ) if (part := timestamp_text(value))), "")
 
 
 def doc_cve_ids(doc, raw=None):

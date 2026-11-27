@@ -6,7 +6,7 @@ from pipeline.config import load_config
 from pipeline.constants import DB
 from pipeline.utils import norm_cnvd, norm_cnnvd
 from pipeline.news_schema import (
-    doc_cve_ids, doc_display_id, doc_provider, doc_published_text,
+    doc_cve_ids, doc_display_id, doc_provider, doc_publication_time, doc_published_text,
     doc_record_id, news_fields, provider_details, reference_links, timestamp_text,
 )
 
@@ -116,12 +116,10 @@ def query_news(providers=None, days=None, record_ids=None):
         providers = sorted({str(provider).strip().lower() for provider in providers if str(provider).strip()})
     if providers == [] or (record_ids is not None and not record_ids):
         return []
-    cutoff = None
     if days is not None:
         days = int(days)
         if days < 1:
             sys.exit("scrape_days must be >= 1")
-        cutoff = datetime.now(timezone.utc) - timedelta(days=days)
     record_ids = [str(record_id) for record_id in (record_ids or [])]
     log.info(
         "Querying MongoDB (%s.news) providers=%s days=%s ids=%d",
@@ -133,17 +131,26 @@ def query_news(providers=None, days=None, record_ids=None):
     query = {"source.provider": {"$in": providers} if providers is not None else {"$type": "string", "$nin": [""]}}
     if record_ids:
         query["_id"] = {"$in": record_ids}
-    if cutoff:
-        query["$or"] = [
-            {"observed_at": {"$gte": cutoff}},
-            {"scraped_at": {"$gte": cutoff.isoformat()}},
-        ]
-    return run_mongo(query, sort=[("observed_at", -1), ("scraped_at", -1), ("code", -1)])
+    sort = [("observed_at", -1), ("scraped_at", -1), ("code", -1)]
+    if days is None:
+        return run_mongo(query, sort=sort)
+
+    now = datetime.now(timezone.utc)
+    cutoff = now - timedelta(days=days)
+    query["$or"] = [
+        {"published_at": {"$gte": cutoff, "$lte": now}},
+        # Keep legacy date fields available for validation after the query.
+        {"published_at": {"$not": {"$type": "date"}}},
+    ]
+    return [
+        doc for doc in run_mongo(query, sort=sort)
+        if (published := doc_publication_time(doc)) is not None and cutoff <= published <= now
+    ]
 
 
 def query_cnvd_by_scrape_days(days):
     docs = query_news(("cnvd",), days=days)
-    log.info("  found %d CNVD record(s) in scrape window", len(docs))
+    log.info("  found %d CNVD record(s) in publication window", len(docs))
     return docs_to_candidates(docs)
 
 
@@ -190,13 +197,13 @@ def record_id_from_match(match):
     return ""  # Other providers require their exact Mongo _id, not a guessed display ID.
 
 
-def candidates_from_payload(payload):
+def candidates_from_payload(payload, *, days=None):
     matches = payload.get("matches") or []
     if not matches:
         return []
     match_record_ids = [record_id_from_match(match) for match in matches]
     record_ids = list(dict.fromkeys(record_id for record_id in match_record_ids if record_id))
-    docs = query_news(record_ids=record_ids)
+    docs = query_news(record_ids=record_ids, days=days)
     candidates = {
         candidate["record_id"]: candidate
         for candidate in docs_to_candidates(docs)

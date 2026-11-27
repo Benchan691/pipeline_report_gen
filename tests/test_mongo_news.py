@@ -1,4 +1,5 @@
 import unittest
+from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
 from pipeline.mongo import (
@@ -88,40 +89,81 @@ class MongoUnifiedNewsTests(unittest.TestCase):
         self.assertEqual(cnnvd["solution"], "Install the released patch.")
 
     def test_query_targets_news_filters_providers_and_keeps_date_window(self):
-        with patch("pipeline.mongo.run_mongo", return_value=[]) as run_mongo:
+        now = datetime(2026, 11, 27, 12, tzinfo=timezone.utc)
+        cutoff = now - timedelta(days=7)
+        with patch("pipeline.mongo.datetime", wraps=datetime) as clock, \
+             patch("pipeline.mongo.run_mongo", return_value=[]) as run_mongo:
+            clock.now.return_value = now
             query_news(
                 ("cnvd", "cnnvd", "avd"),
                 days=7,
                 record_ids=["cnvd:2026-75604", "cnnvd:2026-39774431"],
             )
 
-        script = run_mongo.call_args.args[0]
-        self.assertIn(".news.find(query", script)
-        self.assertIn('const providers = ["avd", "cnnvd", "cnvd"];', script)
-        self.assertIn('const query = {"source.provider": providers === null ? {$type: "string", $nin: [""]} : {$in: providers}};', script)
-        self.assertIn('const recordIds = ["cnvd:2026-75604", "cnnvd:2026-39774431"];', script)
-        self.assertIn("query._id = {$in: recordIds};", script)
-        self.assertIn("query.$or = [{observed_at: {$gte: cutoff}}, {scraped_at: {$gte: cutoffIso}}]", script)
-        self.assertNotIn(".cnvd.find", script)
-        self.assertNotIn(".cnnvd.find", script)
-        self.assertRegex(script, r'const cutoffMs = "\d+";')
+        self.assertEqual(run_mongo.call_args.args[0], {
+            "source.provider": {"$in": ["avd", "cnnvd", "cnvd"]},
+            "_id": {"$in": ["cnvd:2026-75604", "cnnvd:2026-39774431"]},
+            "$or": [
+                {"published_at": {"$gte": cutoff, "$lte": now}},
+                {"published_at": {"$not": {"$type": "date"}}},
+            ],
+        })
+
+    def test_publication_window_uses_only_valid_publisher_timestamps(self):
+        now = datetime(2026, 11, 27, 12, tzinfo=timezone.utc)
+        recent = "2026-11-26T01:00:00Z"
+        old = "2026-11-20T11:59:59Z"
+        nonpublication_dates = {"updated_at": recent, "observed_at": recent, "scraped_at": recent}
+        docs = [
+            {"_id": "recent", "published_at": recent, "observed_at": old},
+            {"_id": "at-cutoff", "published_at": now - timedelta(days=7)},
+            {"_id": "at-now", "published_at": {"$date": now.isoformat()}},
+            {
+                "_id": "old-publication",
+                "published_at": old,
+                "details": {"published_date": recent},
+                **nonpublication_dates,
+            },
+            {"_id": "update-only", **nonpublication_dates},
+            {"_id": "invalid-publication", "published_at": "2026-02-30", **nonpublication_dates},
+            {"_id": "wrapped-update", "published_at": {"updated_at": recent}},
+            {"_id": "future", "published_at": "2026-11-27T12:00:01Z", **nonpublication_dates},
+            {
+                "_id": "legacy-publication",
+                "source": {"provider": "cnnvd"},
+                "published_at": "2026-02-30",
+                "details": {"cnnvd": {"publishTime": "2026/11/20 20:00", "updateTime": recent}},
+            },
+            {
+                "_id": "legacy-update",
+                "source": {"provider": "msrc"},
+                "disclosure_date": recent,
+                "details": {"current_release_date": recent},
+            },
+        ]
+        with patch("pipeline.mongo.datetime", wraps=datetime) as clock, \
+             patch("pipeline.mongo.run_mongo", return_value=docs):
+            clock.now.return_value = now
+            selected = query_news(days=7)
+
+        self.assertEqual([doc["_id"] for doc in selected], ["recent", "at-cutoff", "at-now", "legacy-publication"])
 
     def test_plain_scrape_days_and_explicit_ids_remain_cnvd_only(self):
-        with patch("pipeline.mongo.run_mongo", return_value=[cnvd_doc()]) as run_mongo:
+        recent_doc = {**cnvd_doc(), "published_at": datetime.now(timezone.utc).isoformat()}
+        with patch("pipeline.mongo.run_mongo", return_value=[recent_doc]) as run_mongo:
             candidates = query_cnvd_by_scrape_days(7)
         self.assertEqual([candidate["source"] for candidate in candidates], ["cnvd"])
-        scrape_script = run_mongo.call_args.args[0]
-        self.assertIn('const providers = ["cnvd"];', scrape_script)
-        self.assertIn("query.$or =", scrape_script)
+        query = run_mongo.call_args.args[0]
+        self.assertEqual(query["source.provider"], {"$in": ["cnvd"]})
+        self.assertIn("published_at", query["$or"][0])
 
         with patch("pipeline.mongo.run_mongo", return_value=[cnvd_doc()]) as run_mongo:
             candidates = query_cnvd(["CNVD-2026-75604"])
         self.assertEqual([candidate["record_id"] for candidate in candidates], ["cnvd:2026-75604"])
-        explicit_script = run_mongo.call_args.args[0]
-        self.assertIn('const providers = ["cnvd"];', explicit_script)
-        self.assertIn('const recordIds = ["cnvd:2026-75604"];', explicit_script)
-        self.assertIn("query._id = {$in: recordIds};", explicit_script)
-        self.assertIn('const cutoffMs = "";', explicit_script)
+        self.assertEqual(run_mongo.call_args.args[0], {
+            "source.provider": {"$in": ["cnvd"]},
+            "_id": {"$in": ["cnvd:2026-75604"]},
+        })
 
     def test_cluster_payload_refetches_every_provider_by_canonical_id(self):
         docs = [cnvd_doc(), cnnvd_doc(), {
@@ -147,13 +189,10 @@ class MongoUnifiedNewsTests(unittest.TestCase):
         self.assertEqual([candidate["cnvd_id"] for candidate in candidates], [
             "CNNVD-2026-39774431", "CNVD-2026-75604", "AVD-2026-75604",
         ])
-        script = run_mongo.call_args.args[0]
-        self.assertIn(".news.find(query", script)
-        self.assertIn('const providers = null;', script)
-        self.assertIn('const recordIds = ["cnnvd:2026-39774431", "cnvd:2026-75604", "avd:2026-75604"];', script)
-        self.assertIn("query._id = {$in: recordIds};", script)
-        self.assertNotIn(".cnvd.find", script)
-        self.assertNotIn(".cnnvd.find", script)
+        self.assertEqual(run_mongo.call_args.args[0], {
+            "source.provider": {"$type": "string", "$nin": [""]},
+            "_id": {"$in": ["cnnvd:2026-39774431", "cnvd:2026-75604", "avd:2026-75604"]},
+        })
 
 
 if __name__ == "__main__":

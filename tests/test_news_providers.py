@@ -1,6 +1,7 @@
 import json
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -127,16 +128,14 @@ class NewsProviderTests(unittest.TestCase):
     def test_query_all_providers_and_shortlist_do_not_assume_id_prefix(self):
         with patch("pipeline.mongo.run_mongo", return_value=[]) as mongo:
             query_news(days=7)
-        script = mongo.call_args.args[0]
-        self.assertIn("const providers = null;", script)
-        self.assertIn('{$type: "string", $nin: [""]}', script)
-        self.assertIn("observed_at: {$gte: cutoff}", script)
-        self.assertIn("scraped_at: {$gte: cutoffIso}", script)
+        selector = mongo.call_args.args[0]
+        self.assertEqual(selector["source.provider"], {"$type": "string", "$nin": [""]})
+        self.assertIn("published_at", selector["$or"][0])
         doc = document("juniper", {"products": ["Junos OS"]}, _id="opaque-mongo-key")
         payload = {"matches": [{"record_id": doc["_id"], "source": "juniper", "id": "Advisory"}] * 2}
         with patch("pipeline.mongo.query_news", return_value=[doc]) as query:
             candidates = candidates_from_payload(payload)
-        query.assert_called_once_with(record_ids=["opaque-mongo-key"])
+        query.assert_called_once_with(record_ids=["opaque-mongo-key"], days=None)
         self.assertEqual(len(candidates), 1)
         self.assertEqual(candidates[0]["record_id"], "opaque-mongo-key")
 
@@ -147,10 +146,20 @@ class NewsProviderTests(unittest.TestCase):
             document("govcert", {"affected_systems": ["Target"]}),
             document("msrc", {"product_statuses": [{"type": "3", "product_names": ["Target"]}]}, severity="Low"),
         ]
+        now = datetime(2026, 11, 27, 12, tzinfo=timezone.utc)
+        for doc in docs:
+            doc["published_at"] = "2026-11-26T02:00:00Z"
+        docs.append(document(
+            "old_provider", {"product": "Target"}, severity="High",
+            published_at="2026-11-10T00:00:00Z", updated_at="2026-11-26T02:00:00Z",
+        ))
         term = {"term": "Target", "term_kind": "label", "cluster_id": "T", "cluster_label": "Target", "cluster_size": 1}
-        with patch("pipeline.vuln_match.software_terms", return_value=[term]), \
-             patch("pipeline.vuln_match.query_news", return_value=docs) as query, \
+        with patch("pipeline.mongo.datetime", wraps=datetime) as clock, \
+             patch("pipeline.mongo.run_mongo", return_value=docs), \
+             patch("pipeline.vuln_match.software_terms", return_value=[term]), \
+             patch("pipeline.vuln_match.query_news", wraps=query_news) as query, \
              patch("pipeline.vuln_match.confirm_software_match", return_value={"related": True, "confidence": "high", "reason": "direct"}):
+            clock.now.return_value = now
             payload, _ = build_filtered_matches({"severity_filter": ["High", "Critical"], "vuln_match_scrape_days": 7})
         query.assert_called_once_with(None, days=7)
         self.assertEqual({item["source"] for item in payload["matches"]}, {"github_advisory", "future_provider"})
