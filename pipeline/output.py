@@ -6,12 +6,7 @@ from pipeline.formatting import card_date
 
 
 def card_publish_dates(cards):
-    dates = []
-    for card in cards:
-        value = card_date(card)
-        if value:
-            dates.append(str(value)[:10])
-    return sorted(dates)
+    return sorted(value for card in cards if (value := card_date(card)))
 
 
 def configured_date_window(cfg, now=None):

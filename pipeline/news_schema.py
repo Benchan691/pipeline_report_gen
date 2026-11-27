@@ -1,7 +1,7 @@
 """Normalize scraper payloads without restricting the providers accepted by news."""
 
 import re
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 
 from pipeline.utils import norm_cnvd, norm_cnnvd, unique
 
@@ -84,18 +84,60 @@ def timestamp_text(value):
         if isinstance(value, dict) and "$numberLong" in value:
             try:
                 return datetime.fromtimestamp(int(value["$numberLong"]) / 1000, timezone.utc).isoformat()
-            except (TypeError, ValueError, OSError):
+            except (TypeError, ValueError, OverflowError, OSError):
                 return ""
     return text(value)
 
 
-def doc_published_text(doc, source=None):
+def _calendar_date(value):
+    if isinstance(value, dict) and "value" in value:
+        value = value["value"]
+    if isinstance(value, dict):
+        wrapped = value.get("$date")
+        if not isinstance(wrapped, str) and not (isinstance(wrapped, dict) and "$numberLong" in wrapped):
+            return ""
+    elif not isinstance(value, (str, date)):
+        return ""
+    value = timestamp_text(value)
+    if not value:
+        return ""
+    iso_value = value[:-1] + "+00:00" if value.endswith("Z") else value
+    try:
+        return datetime.fromisoformat(iso_value).date().isoformat()
+    except ValueError:
+        pass
+    for date_format in (
+        "%Y-%m-%dT%H:%M:%S.%f%z", "%Y-%m-%dT%H:%M:%S.%f",
+        "%Y-%m-%d", "%Y/%m/%d", "%Y.%m.%d", "%Y/%m/%d %H:%M:%S", "%Y/%m/%d %H:%M",
+        "%d %b %Y", "%d %B %Y", "%b %d, %Y", "%B %d, %Y",
+    ):
+        try:
+            return datetime.strptime(value, date_format).date().isoformat()
+        except ValueError:
+            continue
+    return ""
+
+
+def doc_published_text(doc, source=None, *, publication_date_only=False):
     raw = provider_details(doc, source)
-    return next((part for value in (
+    values = (
         doc.get("published_at"), raw.get("published_date"), raw.get("publishDate"),
-        raw.get("publishTime"), doc.get("disclosure_date"), doc.get("published_time"),
+        raw.get("publishTime"),
+    )
+    if publication_date_only:
+        values += (
+            raw.get("published_at"), raw.get("initial_release_date"), raw.get("published"),
+            raw.get("release_date"), doc.get("published_time"),
+        )
+        # These legacy providers stored modification dates in disclosure_date.
+        if doc_provider(doc, source) not in {"cve", "nvd", "msrc", "qianxin"}:
+            values += (doc.get("disclosure_date"),)
+        return next((part for value in values if (part := _calendar_date(value))), "")
+    values += (
+        doc.get("disclosure_date"), doc.get("published_time"),
         doc.get("observed_at"), doc.get("scraped_at"),
-    ) if (part := timestamp_text(value))), "")
+    )
+    return next((part for value in values if (part := timestamp_text(value))), "")
 
 
 def doc_cve_ids(doc, raw=None):
