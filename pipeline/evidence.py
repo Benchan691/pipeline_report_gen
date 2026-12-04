@@ -409,11 +409,12 @@ def hydrate_cached_card(candidate, cached_card, warned=None):
     card.setdefault("why_matters", "")
     card.setdefault("how_to_respond", candidate.get("solution") or "")
     card["affected_products"] = candidate.get("affected_products") or card.get("affected_products") or []
-    card.setdefault("cluster_label", candidate.get("cluster_label") or "")
-    card.setdefault("matched_software", candidate.get("matched_software") or "")
+    for key, default in (("cluster_label", ""), ("matched_software", ""), ("mark", None), ("mark_reasons", [])):
+        if key in candidate:
+            card[key] = candidate[key]
+        else:
+            card.setdefault(key, default)
     card.setdefault("references", candidate.get("references") or [])
-    card.setdefault("mark", candidate.get("mark"))
-    card.setdefault("mark_reasons", candidate.get("mark_reasons") or [])
     normalize_localized_fields(card, warned)
     card["doc"] = candidate["doc"]
     return card

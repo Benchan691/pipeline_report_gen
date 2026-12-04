@@ -1,246 +1,241 @@
+import csv
 import json
 import unittest
-from unittest.mock import call, patch
+from collections import Counter
+from datetime import datetime, timezone
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
-from pipeline.vuln_match import (
-    cap_per_cluster,
-    build_filtered_matches,
-    clean_term,
-    confirm_software_match,
-    first_match,
-    match_confirmation_prompt,
-    norm_id,
-    norm_severity,
-    ranked_matches,
-    searchable_text,
-)
+from pipeline.cli import main
+from pipeline.dependencies import Document, load_workbook
+from pipeline.evidence import hydrate_cached_card, normalize_card
+from pipeline.excel_report import weekly_region_blocks
+from pipeline.vendor_matcher import classify, load_inventory
+from pipeline.vuln_match import build_filtered_matches
+
+
+ROOT = Path(__file__).resolve().parents[1]
+INVENTORY_HEADER = ("vendor", "product", "vendor_aliases", "product_aliases")
+INVENTORY_FIXTURE = [
+    ("Acme, Inc.", "Widget", "ACME Labs", "W12|Widget Pro"),
+    ("Orbit", "Java", "Orbit Software", "Orbit Java"),
+    ("例子科技", "安全工具", "例子科技有限公司", "安全插件"),
+]
+MATCH_CASES = [
+    ("root pair and company suffix", {"vendor": "ACME Corporation", "product": "Widget"}, "confirmed", 2),
+    ("paired aliases", {"details": {"affected": [{"vendor": "Acme Labs LLC", "product": "W12"}]}}, "confirmed", 2),
+    ("CNA pair", {"details": {"containers": {"cna": {"affected": [
+        {"vendor": "Acme", "product": "Widget Pro"},
+    ]}}}}, "confirmed", 2),
+    ("package pair", {"details": {"vulnerabilities": [{"package": {"ecosystem": "Orbit", "name": "Java"}}]}}, "confirmed", 3),
+    ("affected entry object", {"affected_products": {"manufacturer": "Acme", "product_name": "Widget"}}, "confirmed", 2),
+    ("nested vulnerability information", {"details": {"description": {"vulnerability_information": {
+        "vendor": "例子科技", "product": "安全插件",
+    }}}}, "confirmed", 4),
+    ("crossed entries", {"details": {"affected": [
+        {"vendor": "Acme", "product": "Other"}, {"vendor": "Other", "product": "Widget"},
+    ]}}, None, None),
+    ("text fallback", {"title": "ACME Labs W12 issue"}, "probable", 2),
+    ("one nested text value", {"details": {"description": [{"value": "Orbit Software Java issue"}]}}, "probable", 3),
+    ("CSV row order", {"title": "Orbit Java and Acme Widget"}, "probable", 2),
+    ("CJK spaces", {"title": "例 子 科 技 的 安 全 工 具"}, "probable", 4),
+    ("conflicting complete pair", {"vendor": "Other", "product": "Widget", "title": "Acme Widget"}, None, None),
+    ("substring", {"title": "Orbit JavaScript"}, None, None),
+    ("product only", {"product": "Widget", "title": "Issue in Widget"}, None, None),
+    ("split fields", {"title": "Widget", "summary": "Acme"}, None, None),
+    ("split text array", {"description": [{"value": "Acme"}, {"value": "Widget"}]}, None, None),
+    ("unrelated fields", {"references": ["Acme Widget"], "description": {"other": "Acme Widget"}}, None, None),
+]
+
+
+def write_inventory(path, values=INVENTORY_FIXTURE):
+    with path.open("w", encoding="utf-8-sig", newline="") as file:
+        writer = csv.writer(file)
+        writer.writerow(INVENTORY_HEADER)
+        writer.writerows(values)
+    return str(path)
+
+
+def news_record(record_id, *, vendor="Acme", product="Widget", severity="High", provider="example"):
+    return {
+        "_id": record_id,
+        "source": {"provider": provider},
+        "code": "CVE-2026-10001",
+        "cve_ids": ["CVE-2026-10001", "CVE-2026-10002"],
+        "title": f"{product} security update",
+        "vendor": vendor,
+        "product": product,
+        "severity": severity,
+        "published_at": datetime.now(timezone.utc).isoformat(),
+        "references": [f"https://example.test/advisories/{index}" for index in range(1, 7)],
+    }
 
 
 class VulnerabilityMatchTests(unittest.TestCase):
-    def test_normalizes_terms_ids_and_severity(self):
-        self.assertEqual(clean_term("Java 8 Update 202 (64-bit)"), "Java")
-        self.assertEqual(norm_id("cnvd", "2026-24916"), "CNVD-2026-24916")
-        self.assertEqual(norm_severity("中\n(AV:L)"), "Medium")
+    def test_new_inventory_loads_with_aliases(self):
+        rows = load_inventory(ROOT / "cluster/software_cluster_summary_v3.csv")
+        self.assertEqual(len(rows), 231)
+        match = classify({"vendor": "二三四五", "product": "2345加速浏览器"}, rows)
+        self.assertEqual(match["matched_product"], "2345 Explorer")
 
-    def test_does_not_match_language_mentions_as_software(self):
-        document = {"title": "Conductor vulnerability", "details": {"cnnvd": {"vulDesc": "An inline JavaScript or Python expression is evaluated.", "productName": "Conductor"}}}
-        self.assertIsNone(first_match([{"term": "Python"}, {"term": "Java"}], searchable_text("cnnvd", document)))
+    def test_csv_validation_fails_before_querying_mongo(self):
+        for contents, message in (
+            ("", "expected columns"),
+            ("cluster_id_v3,cluster_label_v3\nC001,Widget\n", "expected columns"),
+            (",".join(INVENTORY_HEADER) + "\n", "at least one"),
+            (",".join(INVENTORY_HEADER) + "\nAcme,Widget,\n", "four columns"),
+            (",".join(INVENTORY_HEADER) + '\n"Unclosed,Widget,,\n', "unexpected end"),
+            (",".join(INVENTORY_HEADER) + "\nAcme,unknown,,\n", "invalid product"),
+            (",".join(INVENTORY_HEADER) + "\nAcme,Widget,," + "|".join(f"Widget {i}" for i in range(11)),
+             "more than 10 product aliases"),
+        ):
+            with self.subTest(message=message), TemporaryDirectory() as directory:
+                path = Path(directory) / "inventory.csv"
+                path.write_text(contents, encoding="utf-8")
+                with patch("pipeline.vuln_match.query_news") as query:
+                    with self.assertRaisesRegex(ValueError, message):
+                        build_filtered_matches({"software_cluster_csv": str(path)})
+                query.assert_not_called()
 
-    def test_ranking_and_cluster_cap_prioritize_highest_scored_items(self):
-        items = [
-            {"id": "C1", "cluster_id": "chrome", "severity": "Critical", "mark": 10},
-            {"id": "C2", "cluster_id": "chrome", "severity": "High", "mark": 9},
-            {"id": "J1", "cluster_id": "java", "severity": "High", "mark": 8},
-        ]
-        self.assertEqual([item["id"] for item in cap_per_cluster(items, 1)], ["C1", "J1"])
-        self.assertEqual([item["id"] for item in ranked_matches(items, 2)], ["C1", "C2"])
-
-    def test_confirmation_respects_configured_thinking_and_uses_response(self):
-        document = {"code": "CNNVD-1", "title": "Google Chrome vulnerability", "details": {"cnnvd": {"vulName": "Google Chrome vulnerability", "productName": "Google Chrome"}}}
-        match = {"term": "Google Chrome", "cluster_label": "Google Chrome", "cluster_id": "C1", "cluster_size": 1, "term_kind": "label"}
-        answer = json.dumps({"related": True, "confidence": "high", "reason": "direct match"})
-        for setting, expected in ((None, True), (True, True), (False, False)):
-            with self.subTest(thinking=setting):
-                cfg = {"ai_base_url": "http://test", "ai_model": "test", "vuln_match_ai_max_tokens": 123, "vuln_match_thinking_budget_tokens": 45}
-                if setting is not None:
-                    cfg["vuln_match_enable_thinking"] = setting
-                content = "<think>Product relationship checked.</think>\n" + answer if expected else answer
-                body = json.dumps({"choices": [{"message": {"content": content}}]}).encode("utf-8")
-                with patch("pipeline.evidence.urllib.request.urlopen") as urlopen:
-                    urlopen.return_value.__enter__.return_value.read.return_value = body
-                    result = confirm_software_match(document, "cnnvd", match, cfg)
-
-                payload = json.loads(urlopen.call_args.args[0].data)
-                self.assertEqual(result, {"related": True, "confidence": "high", "reason": "direct match"})
-                self.assertEqual(payload["max_tokens"], 123)
-                self.assertEqual(payload["chat_template_kwargs"], {"enable_thinking": expected})
-                if expected:
-                    self.assertEqual(payload["thinking_budget_tokens"], 45)
+    def test_rust_match_rules(self):
+        with TemporaryDirectory() as directory:
+            rows = load_inventory(write_inventory(Path(directory) / "inventory.csv"))
+        for label, document, confidence, row_number in MATCH_CASES:
+            with self.subTest(case=label):
+                matched = classify(document, rows)
+                if confidence is None:
+                    self.assertIsNone(matched)
                 else:
-                    self.assertNotIn("thinking_budget_tokens", payload)
+                    self.assertEqual((matched["confidence"], matched["row_number"]), (confidence, row_number))
+                    expected_type = "structured_pair" if confidence == "confirmed" else "fallback_segment"
+                    self.assertEqual(matched["evidence"]["type"], expected_type)
 
-    def test_confirmation_prompt_carries_canonical_id_and_display_id(self):
-        document = {
-            "_id": "cnnvd:2026-1000",
-            "code": "2026-1000",
-            "source": {"provider": "cnnvd"},
-            "title": "Google Chrome vulnerability",
-            "details": {"productName": "Google Chrome"},
-        }
+    def test_scoring_prefers_severity_then_confidence_and_breaks_ties_by_record_id(self):
+        high_confirmed = news_record("high-confirmed")
+        critical_probable = news_record("critical-probable", severity="Critical")
+        probable_b = news_record("b", product="Java", vendor="Orbit")
+        for doc, title in ((critical_probable, "Acme Widget"), (probable_b, "Orbit Java")):
+            doc.pop("vendor")
+            doc.pop("product")
+            doc["title"] = title
+        probable_a = {**probable_b, "_id": "a"}
+        with TemporaryDirectory() as directory:
+            cfg = {"software_cluster_csv": write_inventory(Path(directory) / "inventory.csv"),
+                   "vuln_match_top_n": 3, "vuln_match_max_per_cluster": 1, "vuln_match_scrape_days": 7}
+            with patch("pipeline.vuln_match.query_news", return_value=[probable_b, high_confirmed, probable_a, critical_probable]) as query:
+                payload, stats = build_filtered_matches(cfg)
+            query.assert_called_once_with(None, days=7)
+        self.assertEqual(payload["record_ids"], ["critical-probable", "a"])
+        self.assertEqual(stats, {"inventory_matches": 4, "confirmed": 1, "probable": 3, "shortfall": 1})
+        self.assertEqual(payload["matches"][0]["mark"], 429)
 
-        _, user = match_confirmation_prompt(document, "cnnvd", {"term": "Google Chrome"})
-
-        parsed = json.loads(user)
-        self.assertEqual(parsed["vuln_id"], "CNNVD-2026-1000")
-        self.assertEqual(parsed["record_id"], "cnnvd:2026-1000")
-
-    def test_confirmation_prompt_defaults_ambiguous_and_indirect_matches_to_false(self):
-        document = {"code": "CNNVD-1", "details": {"cnnvd": {"vulName": "SDK vulnerability", "productName": "Snowflake Snowpark Python SDK"}}}
-        match = {"term": "Python", "cluster_label": "Python"}
-
-        system, user = match_confirmation_prompt(document, "cnnvd", match)
-
-        self.assertIn("keyword match is an untrusted", system)
-        self.assertIn("when evidence is missing, ambiguous, indirect, or conflicting, return related=false", system)
-        self.assertIn("A medium- or low-confidence relationship must be related=false", system)
-        self.assertIn("plugins, connectors, integrations", system)
-        self.assertEqual(json.loads(user)["product"], "Snowflake Snowpark Python SDK")
-
-    def test_confirmation_rejects_non_boolean_or_unavailable_responses(self):
-        document = {"code": "CNNVD-1", "details": {"cnnvd": {}}}
-        match = {"term": "Chrome", "cluster_label": "Chrome"}
-        cfg = {"ai_base_url": "http://test", "ai_model": "test"}
-        with patch("pipeline.evidence.call_ai", return_value=json.dumps({"related": "false"})):
-            self.assertFalse(confirm_software_match(document, "cnnvd", match, cfg)["related"])
-        with patch("pipeline.evidence.call_ai", return_value="not json"):
-            self.assertFalse(confirm_software_match(document, "cnnvd", match, cfg)["related"])
-        with patch("pipeline.evidence.call_ai", side_effect=SystemExit("offline")):
-            self.assertEqual(confirm_software_match(document, "cnnvd", match, cfg)["reason"], "llm_unavailable")
-
-    def test_post_selection_verification_backfills_and_respects_cluster_cap(self):
-        terms = [
-            {"term": "Chrome", "term_kind": "label", "cluster_id": "chrome", "cluster_label": "Chrome", "cluster_size": 1},
-            {"term": "Java", "term_kind": "label", "cluster_id": "java", "cluster_label": "Java", "cluster_size": 1},
-        ]
-        docs = [
-            {"code": "1", "title": "Chrome critical", "severity": "Critical", "source": {"provider": "cnvd"}, "details": {"cnvd": {}}},
-            {"code": "2", "title": "Chrome high", "severity": "High", "source": {"provider": "cnvd"}, "details": {"cnvd": {}}},
-            {"code": "3", "title": "Java high", "severity": "High", "source": {"provider": "cnvd"}, "details": {"cnvd": {}}},
-            {"code": "4", "title": "Java medium", "severity": "Medium", "source": {"provider": "cnvd"}, "details": {"cnvd": {}}},
-        ]
-        cfg = {"vuln_match_top_n": 3, "vuln_match_max_per_cluster": 1}
-
-        with patch("pipeline.vuln_match.software_terms", return_value=terms), \
-             patch("pipeline.vuln_match.docs_for", return_value=docs), \
-             patch("pipeline.vuln_match.confirm_software_match", side_effect=[
-                 {"related": False, "confidence": "low", "reason": "wrong product"},
-                 {"related": True, "confidence": "high", "reason": "direct"},
-                 {"related": True, "confidence": "high", "reason": "direct"},
-             ]) as confirm:
+    def test_global_and_product_limits_apply_after_matching(self):
+        rows = [(f"Vendor {group}", f"Product {group}", "", "") for group in range(7)]
+        docs = [news_record(f"{group}-{i}", vendor=vendor, product=product)
+                for group, (vendor, product, _, _) in enumerate(rows) for i in range(6)]
+        docs.extend((docs[0], news_record("product-only", vendor="")))
+        with TemporaryDirectory() as directory, patch("pipeline.vuln_match.query_news", return_value=docs):
+            cfg = {"software_cluster_csv": write_inventory(Path(directory) / "inventory.csv", rows),
+                   "vuln_match_top_n": 30, "vuln_match_max_per_cluster": 5}
             payload, stats = build_filtered_matches(cfg)
+        self.assertEqual(stats["inventory_matches"], 42)
+        self.assertEqual(len(set(payload["record_ids"])), 30)
+        self.assertEqual(sorted(Counter(m["cluster_id"] for m in payload["matches"]).values()), [5] * 6)
 
-        self.assertEqual([item["id"] for item in payload["matches"]], ["CNVD-2", "CNVD-3"])
-        self.assertEqual(confirm.call_count, 3)
-        self.assertEqual(stats["llm_rejected"], 1)
-        self.assertEqual(stats["cluster_cap_skipped"], 1)
-        self.assertEqual(stats["shortfall"], 1)
+    def test_cache_refreshes_match_metadata_and_reuses_summary(self):
+        metadata = {"cluster_label": "Widget", "matched_software": "Widget", "mark": 349,
+                    "mark_reasons": ["inventory:confirmed:Acme/Widget+40"]}
+        candidate = {"record_id": "example:1", "cnvd_id": "CVE-2026-10001", "search_id": "CVE-2026-10001",
+                     "title": "Widget", "source": "example", "doc": {}, **metadata}
+        cached = {"what_happened": {"zh": "已保存的摘要", "en": "Saved summary"}, "cluster_label": "Old label",
+                  "matched_software": "Old label", "mark": 200, "mark_reasons": ["llm_related:high"]}
+        card = hydrate_cached_card(candidate, cached)
+        self.assertEqual({key: card[key] for key in metadata}, metadata)
+        self.assertEqual(card["what_happened"], cached["what_happened"])
+        self.assertEqual(cached["cluster_label"], "Old label")
 
-    def test_post_selection_stops_verifying_once_full(self):
-        term = {"term": "Chrome", "term_kind": "label", "cluster_id": "chrome", "cluster_label": "Chrome", "cluster_size": 1}
-        docs = [
-            {"code": str(index), "title": f"Chrome {index}", "severity": "High", "source": {"provider": "cnvd"}, "details": {"cnvd": {}}}
-            for index in range(1, 5)
-        ]
-        cfg = {"vuln_match_top_n": 2, "vuln_match_max_rejected": 3}
-        accepted = {"related": True, "confidence": "high", "reason": "direct"}
-        rejected = {"related": False, "confidence": "high", "reason": "wrong product"}
+    def test_cluster_match_needs_no_ai_or_search_config(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "config.json").write_text(json.dumps({
+                "software_cluster_csv": write_inventory(root / "inventory.csv"),
+                "vuln_match_scrape_days": 7,
+                "vuln_match_max_rejected": -1,  # A legacy key is ignored.
+            }))
+            doc = news_record("opaque-mongo-key")
+            with (
+                patch("pipeline.config.PROJECT_ROOT", root), patch("pipeline.config.load_dotenv"),
+                patch("sys.argv", ["main.py", "--cluster-match"]),
+                patch("pipeline.mongo.run_mongo", return_value=[doc]) as query,
+                patch("pipeline.cli.check_ai_connectivity") as preflight,
+                patch("pipeline.evidence.call_ai") as ai,
+                patch("pipeline.cli.search_mod.search_candidates") as search,
+            ):
+                main()
+            self.assertEqual(query.call_args_list[-1].args[0]["_id"], {"$in": ["opaque-mongo-key"]})
+            preflight.assert_not_called()
+            ai.assert_not_called()
+            search.assert_not_called()
 
-        with patch("pipeline.vuln_match.software_terms", return_value=[term]), \
-             patch("pipeline.vuln_match.docs_for", return_value=docs), \
-             patch("pipeline.vuln_match.confirm_software_match", side_effect=[rejected, accepted, accepted, accepted]) as confirm:
-            payload, stats = build_filtered_matches(cfg)
+    def test_local_pipeline_enriches_only_selected_records_and_builds_reports(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = {
+                "software_cluster_csv": write_inventory(root / "inventory.csv"),
+                "use_filtered_vuln_ids": True, "scrape_days": 7, "vuln_match_scrape_days": 7,
+                "vuln_match_max_per_cluster": 1, "vuln_match_top_n": 2, "severity_filter": ["High", "Critical"],
+                "ai_model": "test", "ai_base_url": "http://example.test", "email_delivery": "attachment",
+                "output_root": str(root / "output"), "evidence_json": str(root / "evidence.json"),
+                "output_docx": "report.docx", "output_weekly_excel": "weekly.xlsx",
+                "docx_template": str(ROOT / "templates/report.docx"),
+                "weekly_excel_template": str(ROOT / "templates/weekly_disclosure.xlsx"),
+            }
+            (root / "config.json").write_text(json.dumps(config))
+            docs = [
+                news_record("winner", severity="Critical"), news_record("capped"),
+                news_record("other-winner", vendor="Orbit", product="Java", provider="other"),
+                news_record("wrong-vendor", vendor="Another", severity="Critical"),
+            ]
+            expected = ["winner", "other-winner"]
 
-        self.assertEqual([item["id"] for item in payload["matches"]], ["CNVD-2", "CNVD-3"])
-        self.assertEqual(confirm.call_count, 3)
-        self.assertEqual(stats["llm_rejected"], 1)
-        self.assertFalse(stats["rejection_limit_reached"])
+            def search_selected(candidates, _cfg):
+                self.assertEqual([c["record_id"] for c in candidates], expected)
+                return [{"record_id": c["record_id"], "candidate_id": c["candidate_id"],
+                         "task_type": "what_happened", "url": c["references"][0]} for c in candidates]
 
-    def test_rejection_limit_stops_confirmation_and_keeps_accepted_matches(self):
-        terms = [
-            {"term": label, "term_kind": "label", "cluster_id": label.lower(), "cluster_label": label, "cluster_size": 1}
-            for label in ("Chrome", "Java", "Firefox")
-        ]
-        docs = [
-            {"code": "5", "title": "Firefox medium", "severity": "Medium", "source": {"provider": "cnvd"}, "details": {}},
-            {"code": "4", "title": "Java high", "severity": "High", "source": {"provider": "cnvd"}, "details": {}},
-            {"code": "3", "title": "Java high", "severity": "High", "source": {"provider": "cnvd"}, "details": {}},
-            {"code": "2", "title": "Chrome high", "severity": "High", "source": {"provider": "cnvd"}, "details": {}},
-            {"code": "1", "title": "Chrome critical", "severity": "Critical", "source": {"provider": "cnvd"}, "details": {}},
-        ]
-        cfg = {"vuln_match_top_n": 3, "vuln_match_max_rejected": 2, "vuln_match_max_per_cluster": 1}
-        accepted = {"related": True, "confidence": "high", "reason": "direct"}
-        rejected = {"related": False, "confidence": "high", "reason": "wrong product"}
+            def summarize_selected(candidates, results, _cfg):
+                self.assertEqual([c["record_id"] for c in candidates], expected)
+                self.assertEqual([r["record_id"] for r in results], expected)
+                return [normalize_card({"what_happened": "示例漏洞", "confidence": "high"}, result, candidate)
+                        for candidate, result in zip(candidates, results)]
 
-        with patch("pipeline.vuln_match.software_terms", return_value=terms), \
-             patch("pipeline.vuln_match.docs_for", return_value=docs), \
-             patch("pipeline.vuln_match.confirm_software_match", side_effect=[accepted, rejected, rejected, accepted]) as confirm:
-            payload, stats = build_filtered_matches(cfg)
-
-        self.assertEqual([item["id"] for item in payload["matches"]], ["CNVD-1"])
-        self.assertEqual([entry.args[0]["code"] for entry in confirm.call_args_list], ["1", "3", "4"])
-        self.assertEqual(stats["llm_rejected"], 2)
-        self.assertEqual(stats["cluster_cap_skipped"], 1)
-        self.assertEqual(stats["shortfall"], 2)
-        self.assertTrue(stats["rejection_limit_reached"])
-
-    def test_zero_or_missing_rejection_limit_keeps_checking_until_accepted(self):
-        term = {"term": "Chrome", "term_kind": "label", "cluster_id": "chrome", "cluster_label": "Chrome", "cluster_size": 1}
-        docs = [
-            {"code": str(index), "title": "Chrome high", "severity": "High", "source": {"provider": "cnvd"}, "details": {}}
-            for index in range(1, 5)
-        ]
-        accepted = {"related": True, "confidence": "high", "reason": "direct"}
-        rejected = {"related": False, "confidence": "high", "reason": "wrong product"}
-        for setting in (None, 0):
-            with self.subTest(max_rejected=setting):
-                cfg = {"vuln_match_top_n": 1}
-                if setting is not None:
-                    cfg["vuln_match_max_rejected"] = setting
-                with patch("pipeline.vuln_match.software_terms", return_value=[term]), \
-                     patch("pipeline.vuln_match.docs_for", return_value=docs), \
-                     patch("pipeline.vuln_match.confirm_software_match", side_effect=[rejected, rejected, accepted, accepted]) as confirm:
-                    payload, stats = build_filtered_matches(cfg)
-
-                self.assertEqual([item["id"] for item in payload["matches"]], ["CNVD-3"])
-                self.assertEqual(confirm.call_count, 3)
-                self.assertEqual(stats["llm_rejected"], 2)
-                self.assertFalse(stats["rejection_limit_reached"])
-
-    def test_negative_rejection_limit_fails_before_loading_vulnerabilities(self):
-        with patch("pipeline.vuln_match.software_terms", return_value=[]), \
-             patch("pipeline.vuln_match.docs_for") as query:
-            with self.assertRaisesRegex(ValueError, "vuln_match_max_rejected must be"):
-                build_filtered_matches({"vuln_match_max_rejected": -1})
-
-        query.assert_not_called()
-
-    def test_cluster_scan_reads_all_providers_and_keeps_mongo_ids(self):
-        terms = [
-            {"term": "Chrome", "term_kind": "label", "cluster_id": "chrome", "cluster_label": "Chrome", "cluster_size": 1},
-            {"term": "Firefox", "term_kind": "label", "cluster_id": "firefox", "cluster_label": "Firefox", "cluster_size": 1},
-        ]
-        cnvd = {
-            "_id": "cnvd:2026-1",
-            "code": "2026-1",
-            "source": {"provider": "cnvd"},
-            "title": "Chrome vulnerability",
-            "severity": "High",
-            "details": {"affected_products": ["Chrome"]},
-        }
-        cnnvd = {
-            "_id": "cnnvd:2026-2",
-            "code": "2026-2",
-            "source": {"provider": "cnnvd"},
-            "title": "Firefox vulnerability",
-            "severity": "High",
-            "details": {"productName": "Firefox"},
-        }
-        unrelated = {
-            "_id": "avd:2026-3",
-            "code": "2026-3",
-            "source": {"provider": "avd"},
-            "title": "Chrome vulnerability from AVD",
-            "severity": "Critical",
-        }
-        accepted = {"related": True, "confidence": "high", "reason": "direct product match"}
-
-        with patch("pipeline.vuln_match.software_terms", return_value=terms), \
-             patch("pipeline.vuln_match.docs_for", return_value=[cnvd, cnnvd, unrelated, {"title": "Chrome", "severity": "High"}]) as query, \
-             patch("pipeline.vuln_match.confirm_software_match", return_value=accepted):
-            payload, _ = build_filtered_matches({"vuln_match_top_n": 5})
-
-        self.assertEqual(query.call_args_list, [call(None, None)])
-        self.assertEqual({item["record_id"] for item in payload["matches"]}, {
-            "cnvd:2026-1", "cnnvd:2026-2", "avd:2026-3",
-        })
-        self.assertEqual({item["id"] for item in payload["matches"]}, {"CNVD-2026-1", "CNNVD-2026-2", "AVD-2026-3"})
+            with (
+                patch("pipeline.config.PROJECT_ROOT", root), patch("pipeline.config.load_dotenv"),
+                patch("sys.argv", ["main.py", "--local-only"]),
+                patch("pipeline.mongo.run_mongo", return_value=docs),
+                patch("pipeline.cli.check_ai_connectivity"), patch("pipeline.cli.add_english_translations", side_effect=lambda cards, _: cards),
+                patch("pipeline.cli.search_mod.search_candidates", side_effect=search_selected) as search,
+                patch("pipeline.cli.extract_evidence_cards", side_effect=summarize_selected) as summarize,
+                patch("pipeline.report_identity.call_ai", return_value='{"items":[]}'),
+                patch("pipeline.cli.send_email_from_folder") as send,
+            ):
+                main()
+            search.assert_called_once()
+            summarize.assert_called_once()
+            send.assert_not_called()
+            folder, = (root / "output").iterdir()
+            for path in folder.glob("*.docx"):
+                doc = Document(path)
+                self.assertEqual(len(doc.tables), 2)
+                for table in doc.tables:
+                    self.assertEqual(table.rows[1].cells[1].text, "CVE-2026-10001")
+                    self.assertEqual(table.rows[6].cells[0].text.count("https://example.test/advisories/"), 5)
+                    self.assertFalse(table.autofit)
+            self.assertEqual(len(list(folder.glob("*.docx"))), 2)
+            sheet = load_workbook(next(folder.glob("*.xlsx"))).active
+            for start, end, _ in weekly_region_blocks(sheet):
+                self.assertEqual([sheet.cell(row, 3).value for row in range(start, end + 1) if sheet.cell(row, 3).value],
+                                 ["CVE-2026-10001"] * 2)
+            cards = json.loads((root / "evidence.json").read_text())["vulnerability_cards"]
+            self.assertTrue(all(len(c["cve_ids"]) == 2 and len(c["references"]) == 6 for c in cards))

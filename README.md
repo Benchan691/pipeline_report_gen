@@ -43,7 +43,7 @@ Attachment delivery preserves the folder structure and skips eDrive and the Clou
 
 ## How it works
 
-1. Optionally match recent records from every scraper provider to the software-cluster summary.
+1. Optionally match recently published records from every scraper provider to the vendor/product inventory.
 2. Load the selected records from MongoDB.
 3. Search SearXNG or Firecrawl for each vulnerability.
 4. Extract source-grounded evidence in Chinese with the configured AI server.
@@ -62,7 +62,7 @@ Run these from the repository root.
 | `.venv/bin/python main.py` | Run the complete report pipeline and send the output ZIP to Zimbra. |
 | `.venv/bin/python main.py --email-delivery attachment` | Run the complete report pipeline and email the output folder ZIP directly to the configured To, CC, and BCC recipients. |
 | `.venv/bin/python main.py --local-only` | Run the complete report pipeline and save the dated output folder locally without sending email or publishing a CloudAMQP wake-up. |
-| `.venv/bin/python main.py --cluster-match` | Match vulnerabilities to software clusters only; does not search or write reports. |
+| `.venv/bin/python main.py --cluster-match` | Match vulnerabilities to the software inventory using MongoDB and the CSV. |
 | `.venv/bin/python main.py --translate` | Add or refresh English translations in the existing evidence JSON. |
 | `.venv/bin/python main.py --build-reports` | Build reports from existing evidence JSON; does not search or send email. Optionally uploads to eDrive when configured and using eDrive delivery. |
 | `.venv/bin/python main.py --send-transfer 20260706_173000` | Send an existing output folder as a ZIP through Zimbra and publish a CloudAMQP wake-up. |
@@ -88,14 +88,11 @@ For `--send-transfer` and `--send-email`, pass either a run-folder name under `o
 | `scrape_days` | Publication lookback in days for CNVD records when `cnvd_ids` is not set. |
 | `mongo_uri` | MongoDB connection URI for the `vulnerabilities` database. Set `MONGODB_URI` in `.env` to override it, especially when using credentials. |
 | `cnvd_ids` | Optional CNVD ID list; resolves `cnvd:<id>` records from `vulnerabilities.news` and overrides `scrape_days`. |
-| `use_filtered_vuln_ids` | Enable software-cluster matching against all providers in `vulnerabilities.news`, identified by `source.provider`. |
-| `vuln_match_scrape_days` | Publication lookback in days for software-cluster matching. Defaults to `scrape_days`. |
-| `software_cluster_csv` | Sorted software-cluster summary used for matching. |
+| `use_filtered_vuln_ids` | Enable vendor/product inventory matching across all providers in `vulnerabilities.news`. |
+| `vuln_match_scrape_days` | Publication lookback in days for inventory matching. Defaults to `scrape_days`. |
+| `software_cluster_csv` | Inventory with columns `vendor,product,vendor_aliases,product_aliases`. Separate aliases with `\|`. |
 | `vuln_match_top_n` | Maximum accepted matches per run (default `20`; this configuration uses `30`). |
-| `vuln_match_max_rejected` | Maximum AI-rejected candidates per run. `0` means unlimited (default); this configuration uses `100`. |
-| `vuln_match_max_per_cluster` | Maximum accepted matches per software cluster. `0` means unlimited. |
-| `vuln_match_enable_thinking` | Enable thinking for AI software-cluster confirmation (`true` by default). Set to `false` to disable it. |
-| `vuln_match_thinking_budget_tokens` | Thinking-token budget for software-cluster confirmation; ignored when thinking is disabled. |
+| `vuln_match_max_per_cluster` | Maximum matches per inventory vendor/product pair. `0` means unlimited. |
 | `report_identity_batch_size` | Number of unique vendor/product summaries sent to AI together (default `8`). Unchanged summaries are cached. |
 | `search_provider` | `firecrawl` or `searxng`. |
 | `firecrawl_retries` | Max Firecrawl attempts on failure (default `5`). |
@@ -123,9 +120,7 @@ Configure report recipients in `config.json`, for example:
 
 Use `[]` for any unused recipient field. At least one address across To, CC, and BCC is required. These settings apply to attachment and eDrive report emails, including `--receive-transfer`. Transfer-bridge emails still go to `ZIMBRA_EMAIL`. `EMAIL_RECEIVER` in `.env` is used only when `email_receiver` is absent from `config.json`; an explicit empty value prevents that fallback. Keep the sender credentials in `.env`.
 
-Use JSON booleans (`true` or `false`, without quotes) for `vuln_match_enable_thinking`. Evidence extraction and English translation keep thinking disabled.
-
-AI confirmation checks candidates from highest score to lowest and stops when either the accepted or rejected limit is reached, or candidates run out. Candidates skipped because a cluster is full do not count as AI rejections. Set `vuln_match_max_rejected` to a non-negative integer. The pipeline continues with the accepted records collected so far, which may be fewer than `vuln_match_top_n`; if none were accepted, it exits without building reports.
+The inventory filter follows the confirmed and probable rules in `webserver-rust`'s vendor matcher. A confirmed match uses a vendor/product pair from the same structured entry. When there is no complete structured pair, a probable match requires both names in one recognized text field. Both rules support aliases. The first accepted inventory row supplies the matched product. Ranking combines severity, freshness, and match confidence before applying the per-product and report limits. Only selected records proceed to evidence lookup and AI summarization. With no matches, the pipeline exits before generation.
 
 Output filenames come from `output_docx` and `output_weekly_excel`. With `output_date_prefix: true` (the default), the pipeline prefixes each file with the report date range.
 
@@ -135,7 +130,7 @@ Before building reports, AI summarizes one vendor and one canonical product name
 
 Both report formats display one main CVE per vulnerability record: the primary `cve_id`, otherwise the first valid ID from `cve_ids`, then the source document. The Word NVD link uses the same selected CVE. Word's Reference section displays the first five unique URLs in their existing order, with each URL shown in full. The evidence cache retains all CVEs and reference links. Missing source fields are shown as `-`. Mongo `_id` remains the record identity in shortlists and evidence caches. The legacy `cnvd_id` field retains the readable advisory identifier for compatibility.
 
-Filtering has no fixed provider list. Shared mapping handles CNVD/CNNVD, AVD, CVE/NVD, GitHub advisories, HKCERT/GovCERT, HPE, Huawei, MSRC, Qianxin, and Zimbra payloads; other providers use common product, vendor, description, remediation, and reference fields. Nested affected packages and vulnerable CPEs are normalized for matching. Keyword candidates still require AI confirmation, and configured severity and date filters apply to every provider. Records without a severity do not pass a configured severity filter.
+Publication date and severity filters apply across all providers. Shared source mapping supplies report fields for CNVD/CNNVD, AVD, CVE/NVD, GitHub advisories, HKCERT/GovCERT, HPE, Huawei, MSRC, Qianxin, Zimbra, and other providers. A configured severity filter requires a recognized severity on the record.
 
 ### .env
 
@@ -161,11 +156,12 @@ Copy [`.env.example`](.env.example) to `.env`, then supply the credentials neede
 
 - [main.py](main.py) — CLI entry point
 - [pipeline/cli.py](pipeline/cli.py) — command orchestration
-- [pipeline/vuln_match.py](pipeline/vuln_match.py) — software-cluster matching
+- [pipeline/vuln_match.py](pipeline/vuln_match.py) — inventory shortlist and ranking
+- [pipeline/vendor_matcher.py](pipeline/vendor_matcher.py) — vendor/product matching rules and CSV loader
 - [pipeline/news_schema.py](pipeline/news_schema.py) — shared scraper field mapping
 - [pipeline/search.py](pipeline/search.py) — SearXNG and Firecrawl search
 - [pipeline/evidence.py](pipeline/evidence.py) — evidence extraction, translation, and cache handling
 - [pipeline/docx_report.py](pipeline/docx_report.py) — DOCX report generation
 - [pipeline/excel_report.py](pipeline/excel_report.py) — XLSX workbook generation
-- [cluster/software_cluster_summary_v3.csv](cluster/software_cluster_summary_v3.csv) — software clusters used for matching
+- [cluster/software_cluster_summary_v3.csv](cluster/software_cluster_summary_v3.csv) — vendor/product inventory
 - [tests/](tests/) — local test suite

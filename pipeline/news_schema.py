@@ -267,11 +267,7 @@ def reference_links(doc, raw):
 
 
 def news_fields(doc, source=None):
-    """Shared fields for candidate intake, keyword matching and AI confirmation.
-
-    Only explicit affected product fields enter keyword matching. Descriptions
-    remain evidence for confirmation, so incidental language names are not hits.
-    """
+    """Shared source fields for candidate intake, evidence, and report formatting."""
     provider = doc_provider(doc, source)
     raw = {**doc, **provider_details(doc, provider)}
     products, vendors = [], []

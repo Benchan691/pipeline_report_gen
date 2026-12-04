@@ -61,12 +61,12 @@ def load_candidates_for_config(cfg):
     if cfg.get("use_filtered_vuln_ids"):
         candidates, stats = load_filtered_candidates(cfg)
         log.info(
-            "Shortlist: keyword_hits=%d, llm_rejected=%d, marked=%d, after_cluster_cap=%d, selected=%d",
-            stats.get("keyword_hits", 0),
-            stats.get("llm_rejected", 0),
-            stats["marked"],
-            stats["after_cluster_cap"],
+            "Shortlist: inventory_matches=%d, confirmed=%d, probable=%d, selected=%d, shortfall=%d",
+            stats["inventory_matches"],
+            stats["confirmed"],
+            stats["probable"],
             len(candidates),
+            stats["shortfall"],
         )
         return candidates
     if cfg.get("cnvd_ids"):
@@ -225,7 +225,7 @@ def build_arg_parser():
     parser.add_argument(
         "--cluster-match",
         action="store_true",
-        help="run software-cluster matching only (keyword + LLM); no search, evidence, or reports",
+        help="match records to the software inventory without search, AI, or reports",
     )
     parser.add_argument(
         "--send-email",
@@ -288,6 +288,12 @@ def main():
         )
 
     setup_logging()
+    if args.cluster_match:
+        cfg = load_config(match_only=True)
+        cfg["use_filtered_vuln_ids"] = True
+        load_candidates_for_config(cfg)
+        log.info("Inventory matching complete.")
+        return
     email_only = bool(args.send_email or args.send_transfer is not None or args.receive_transfer)
     cfg = load_config(email_only=email_only)
     try:
@@ -329,7 +335,6 @@ def main():
             sys.exit(str(exc))
         return
 
-    check_ai_connectivity(cfg)
     if args.translate:
         log.info("Translating evidence JSON")
     elif args.build_reports:
@@ -338,8 +343,6 @@ def main():
     elif args.local_only:
         check_dependencies()
         log.info("Starting local-only vulnerability report pipeline")
-    elif args.cluster_match:
-        log.info("Running cluster match only")
     else:
         check_dependencies()
         log.info("Starting vulnerability report pipeline")
@@ -357,20 +360,8 @@ def main():
         cfg.get("use_filtered_vuln_ids"),
         cfg.get("use_existing_evidence_json"),
     )
-    if args.cluster_match:
-        cfg["use_filtered_vuln_ids"] = True
-        candidates, stats = load_filtered_candidates(cfg)
-        log.info(
-            "Shortlist: keyword_hits=%d, llm_rejected=%d, marked=%d, after_cluster_cap=%d, selected=%d",
-            stats.get("keyword_hits", 0),
-            stats.get("llm_rejected", 0),
-            stats["marked"],
-            stats["after_cluster_cap"],
-            len(candidates),
-        )
-        log.info("Cluster match complete.")
-        return
     candidates = load_candidates_for_config(cfg)
+    check_ai_connectivity(cfg)
     if args.translate:
         cards = load_existing_cards_or_exit(cfg, candidates)
         cards = maybe_translate_cards(cards, cfg, write_back=True)

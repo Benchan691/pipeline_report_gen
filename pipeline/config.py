@@ -69,11 +69,11 @@ def normalize_search_provider(provider):
     return provider
 
 
-def load_config(email_only=False):
+def load_config(email_only=False, *, match_only=False):
     load_dotenv(PROJECT_ROOT / ".env")
     with open(PROJECT_ROOT / "config.json", "r", encoding="utf-8") as f:
         cfg = json.load(f)
-    if not email_only:
+    if not (email_only or match_only):
         required = ["output_docx", "docx_template", "ai_base_url", "ai_model", "evidence_json"]
         for key in required:
             if key not in cfg:
@@ -97,10 +97,6 @@ def load_config(email_only=False):
     cfg.setdefault("results_per_task", 1)
     cfg.setdefault("use_existing_evidence_json", False)
     cfg.setdefault("use_filtered_vuln_ids", False)
-    cfg.setdefault("vuln_match_max_rejected", 0)
-    cfg.setdefault("vuln_match_ai_max_tokens", 4096)
-    cfg.setdefault("vuln_match_enable_thinking", True)
-    cfg.setdefault("vuln_match_thinking_budget_tokens", 2048)
     cfg.setdefault("report_identity_batch_size", 8)
     cfg.setdefault("output_date_prefix", True)
     cfg.setdefault("output_root", "output")
@@ -110,6 +106,6 @@ def load_config(email_only=False):
     cfg.setdefault("email_title", "漏洞報告文件")
     cfg.setdefault("email_body", "各位好：\n本週漏洞報告連結如下，敬請查閱。\n如有任何問題或需要進一步說明，請隨時告知。\n謝謝。")
     _apply_env_overrides(cfg)
-    if not email_only:
+    if not (email_only or match_only):
         cfg["search_provider"] = normalize_search_provider(cfg["search_provider"])
     return cfg
