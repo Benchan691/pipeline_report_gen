@@ -58,6 +58,7 @@ def _apply_env_overrides(cfg):
     cfg["zimbra_password"] = _env_or_cfg(cfg, "ZIMBRA_PASSWORD", "zimbra_password")
     cfg["cloudamqp_url"] = _env_or_cfg(cfg, "CLOUDAMQP_URL", "cloudamqp_url")
     cfg["cloudamqp_queue"] = _env_or_cfg(cfg, "CLOUDAMQP_QUEUE", "cloudamqp_queue", "pipeline_transfer")
+    cfg["filter_api_token"] = _env_or_cfg(cfg, "FILTER_API_TOKEN", "filter_api_token")
 
 
 def normalize_search_provider(provider):
@@ -97,6 +98,7 @@ def load_config(email_only=False, *, match_only=False):
     cfg.setdefault("results_per_task", 1)
     cfg.setdefault("use_existing_evidence_json", False)
     cfg.setdefault("use_filtered_vuln_ids", False)
+    cfg.setdefault("filter_api_url", "http://127.0.0.1:8180")
     cfg.setdefault("report_identity_batch_size", 8)
     cfg.setdefault("output_date_prefix", True)
     cfg.setdefault("output_root", "output")

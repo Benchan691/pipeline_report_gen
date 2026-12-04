@@ -1,7 +1,6 @@
 import json
 import tempfile
 import unittest
-from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -12,7 +11,6 @@ from pipeline.excel_report import build_weekly_excel
 from pipeline.formatting import weekly_row, word_rows
 from pipeline.mongo import candidate_from_news_doc, candidates_from_payload, docs_to_candidates, query_news
 from pipeline.news_schema import doc_cve_ids, news_fields
-from pipeline.vendor_matcher import InventoryRow, classify
 from pipeline.vuln_match import build_filtered_matches
 
 
@@ -99,9 +97,6 @@ class NewsProviderTests(unittest.TestCase):
         self.assertEqual(fields["solution"], "Upgrade Next.js\nApply the mitigation")
         self.assertEqual(fields["severity"], "Critical")
         self.assertEqual(doc_cve_ids(doc), ["CVE-2026-1234"])
-        rows = [InventoryRow("Python Software Foundation", "Python", 2,
-                             frozenset({"python software foundation"}), frozenset({"python"}))]
-        self.assertIsNone(classify(doc, rows))
         self.assertEqual(fields["summary"], "Mentions Python in a comparison.")
 
     def test_msrc_excludes_unaffected_and_fixed_only_products(self):
@@ -141,28 +136,24 @@ class NewsProviderTests(unittest.TestCase):
         self.assertEqual(len(candidates), 1)
         self.assertEqual(candidates[0]["record_id"], "opaque-mongo-key")
 
-    def test_filter_applies_nested_severity_and_dates_for_every_provider(self):
+    def test_filter_applies_nested_severity_for_every_provider(self):
         docs = [
             document("github_advisory", {"vulnerabilities": [{"package": {"ecosystem": "Vendor", "name": "Target"}}], "cvss_severities": {"cvss_v3": {"score": 9.1}}}),
             document("future_provider", {"vendor": "Vendor", "product": "Target"}, severity="HIGH"),
             document("govcert", {"affected_systems": ["Vendor Target"]}),
             document("msrc", {"vendor": "Vendor", "product": "Target"}, severity="Low"),
         ]
-        now = datetime(2026, 11, 27, 12, tzinfo=timezone.utc)
         for doc in docs:
             doc["published_at"] = "2026-11-26T02:00:00Z"
-        docs.append(document(
-            "old_provider", {"vendor": "Vendor", "product": "Target"}, severity="High",
-            published_at="2026-11-10T00:00:00Z", updated_at="2026-11-26T02:00:00Z",
-        ))
-        rows = [InventoryRow("Vendor", "Target", 2, frozenset({"vendor"}), frozenset({"target"}))]
-        with patch("pipeline.mongo.datetime", wraps=datetime) as clock, \
-             patch("pipeline.mongo.run_mongo", return_value=docs), \
-             patch("pipeline.vuln_match.load_inventory", return_value=rows), \
-             patch("pipeline.vuln_match.query_news", wraps=query_news) as query:
-            clock.now.return_value = now
+        # The service has already applied the publication window and found the inventory row.
+        match = {"confidence": "confirmed", "matched_vendor": "Vendor", "matched_product": "Target",
+                 "row_number": 2, "evidence": {"type": "structured_pair", "source": "details.affected[0]"}}
+        returned = ([(doc, match) for doc in docs], {"rows": []},
+                    {"scanned": 4, "matched": 4, "by_confidence": {}, "truncated": False, "elapsed_ms": 1})
+        with patch("pipeline.vuln_match.filter_api.matching_documents", return_value=returned) as service:
             payload, _ = build_filtered_matches({"severity_filter": ["High", "Critical"], "vuln_match_scrape_days": 7})
-        query.assert_called_once_with(None, days=7)
+        self.assertEqual(service.call_count, 1)
+        self.assertEqual(service.call_args.args[1], 7)
         self.assertEqual({item["source"] for item in payload["matches"]}, {"github_advisory", "future_provider"})
 
     def test_same_cve_from_different_providers_keeps_separate_identity_and_cache(self):

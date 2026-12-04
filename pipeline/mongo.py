@@ -197,13 +197,21 @@ def record_id_from_match(match):
     return ""  # Other providers require their exact Mongo _id, not a guessed display ID.
 
 
-def candidates_from_payload(payload, *, days=None):
+def candidates_from_payload(payload, *, days=None, documents=None):
+    """Candidates for a shortlist, in ranked order.
+
+    `documents` maps record ids to records already loaded elsewhere; without it
+    the records are read from MongoDB.
+    """
     matches = payload.get("matches") or []
     if not matches:
         return []
     match_record_ids = [record_id_from_match(match) for match in matches]
     record_ids = list(dict.fromkeys(record_id for record_id in match_record_ids if record_id))
-    docs = query_news(record_ids=record_ids, days=days)
+    if documents is None:
+        docs = query_news(record_ids=record_ids, days=days)
+    else:
+        docs = [documents[record_id] for record_id in record_ids if record_id in documents]
     candidates = {
         candidate["record_id"]: candidate
         for candidate in docs_to_candidates(docs)

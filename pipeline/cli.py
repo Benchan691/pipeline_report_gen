@@ -61,10 +61,11 @@ def load_candidates_for_config(cfg):
     if cfg.get("use_filtered_vuln_ids"):
         candidates, stats = load_filtered_candidates(cfg)
         log.info(
-            "Shortlist: inventory_matches=%d, confirmed=%d, probable=%d, selected=%d, shortfall=%d",
+            "Shortlist: inventory_matches=%d, confirmed=%d, probable=%d, ai_rejected=%d, selected=%d, shortfall=%d",
             stats["inventory_matches"],
             stats["confirmed"],
             stats["probable"],
+            stats["rejected"],
             len(candidates),
             stats["shortfall"],
         )
@@ -225,7 +226,7 @@ def build_arg_parser():
     parser.add_argument(
         "--cluster-match",
         action="store_true",
-        help="match records to the software inventory without search, AI, or reports",
+        help="match records to the software inventory and have the AI check probable matches, without search or reports",
     )
     parser.add_argument(
         "--send-email",
